@@ -95,6 +95,37 @@ http
 
           };
           };
+
+   //応募フォームと連携してリマインドを送ります       
+              if (dataObject.type == "event") {
+          var jsonarrangement = JSON.parse(dataObject.content);
+          var jsonDeployment;
+          var noticestring;
+          var noticechannel;
+          var r = 0;
+
+
+          for (r = 0; r < jsonarrangement.length; r++) {
+            jsonDeployment = jsonarrangement[r];
+            noticestring = jsonDeployment[0];
+            noticechannel = jsonDeployment[1];
+
+            
+            noticechannel.toString();
+
+            console.log(noticestring);
+            console.log(noticechannel);
+
+                        client.channels
+              .cache.get(noticechannel)
+              .send(`@everyone` +
+                "\n" +
+                   noticestring +
+                  "から中間イベント応募が届ています。対応が完了したらリアクションをつけてください。"
+              );
+
+          };
+          };
   
   //ノルマ報告と連携してリマインドを送ります       
               if (dataObject.type == "quota") {
