@@ -109,6 +109,7 @@ http
             jsonDeployment = jsonarrangement[r];
             noticestring = jsonDeployment[0];
             noticechannel = jsonDeployment[1];
+            noticeevent = jsonDeployment[2];
 
             
             noticechannel.toString();
@@ -121,7 +122,7 @@ http
               .send(`@everyone` +
                 "\n" +
                    noticestring +
-                  "から中間イベント応募が届ています。対応が完了したらリアクションをつけてください。"
+                  "さんから" +　noticeevent + "の応募が届ています。対応が完了したらリアクションをつけてください。"
               );
 
           };
