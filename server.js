@@ -2,7 +2,17 @@ const http = require("http");
 const querystring = require("node:querystring");
 const axios = require("axios");
 
-const {Client, GatewayIntentBits} = require("discord.js");
+const {
+  Client,
+  GatewayIntentBits,
+  SlashCommandBuilder,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  ActionRowBuilder,
+  StringSelectMenuBuilder,
+  EmbedBuilder
+} = require("discord.js");
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
@@ -10,6 +20,156 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent
   ]
+});
+
+client.once("ready", async () => {
+  const commands = [
+    new SlashCommandBuilder()
+      .setName("remind")
+      .setDescription("指定日時にリマインドを登録します")
+      .addChannelOption(opt =>
+        opt.setName("channel").setDescription("送信先チャンネル（省略時はこのチャンネル）")
+      )
+      .addMentionableOption(opt =>
+        opt.setName("mention").setDescription("メンション対象（省略時は @everyone）")
+      ),
+    new SlashCommandBuilder()
+      .setName("remind-list")
+      .setDescription("未送信のリマインド一覧を表示・キャンセルします")
+  ];
+
+  // 全サーバーに反映（テスト時は特定の guild.commands.set にすると即時反映）
+  await client.application.commands.set(commands);
+  console.log("Slash commands registered.");
+});
+
+client.on("interactionCreate", async (interaction) => {
+  // 1. /remind コマンド → Modalを表示
+  if (interaction.isChatInputCommand() && interaction.commandName === "remind") {
+    const channel = interaction.options.getChannel("channel") || interaction.channel;
+    const mentionable = interaction.options.getMentionable("mention");
+    const mentionText = mentionable ? mentionable.toString() : "@everyone";
+
+    // customId にチャンネルIDとメンション先を埋め込んで引き継ぐ
+    const modal = new ModalBuilder()
+      .setCustomId(`remind_modal|${channel.id}|${mentionText}`)
+      .setTitle("リマインド登録");
+
+    const dateInput = new TextInputBuilder()
+      .setCustomId("remind_at")
+      .setLabel("送信日時（YYYY-MM-DD HH:mm）")
+      .setPlaceholder("2026-12-10 21:00")
+      .setStyle(TextInputStyle.Short)
+      .setRequired(true);
+
+    const msgInput = new TextInputBuilder()
+      .setCustomId("remind_message")
+      .setLabel("メッセージ内容")
+      .setStyle(TextInputStyle.Paragraph)
+      .setRequired(true);
+
+    modal.addComponents(
+      new ActionRowBuilder().addComponents(dateInput),
+      new ActionRowBuilder().addComponents(msgInput)
+    );
+
+    await interaction.showModal(modal);
+    return;
+  }
+
+  // 2. Modal送信 → GASへ登録リクエスト
+  if (interaction.isModalSubmit() && interaction.customId.startsWith("remind_modal|")) {
+    await interaction.deferReply({ ephemeral: true });
+    const [, channelId, mentionText] = interaction.customId.split("|");
+    const remindAt = interaction.fields.getTextInputValue("remind_at").trim();
+    const message = interaction.fields.getTextInputValue("remind_message").trim();
+
+    // 簡易フォーマットチェック
+    if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(remindAt)) {
+      await interaction.editReply("日時は `YYYY-MM-DD HH:mm` 形式で入力してください。");
+      return;
+    }
+
+    try {
+      await axios.post(process.env.GAS_URL, {
+        action: "create_remind",
+        remindAt,
+        channelId,
+        mention: mentionText,
+        message,
+        authorId: interaction.user.id
+      });
+      await interaction.editReply(
+        `リマインドを登録しました。\n・日時: ${remindAt}\n・送信先: <#${channelId}>\n・メンション: ${mentionText}\n・内容: ${message}`
+      );
+    } catch (err) {
+      console.error(err);
+      await interaction.editReply("スプレッドシートへの登録に失敗しました。");
+    }
+    return;
+  }
+
+  // 3. /remind-list コマンド → 一覧＋キャンセル用メニューを表示
+  if (interaction.isChatInputCommand() && interaction.commandName === "remind-list") {
+    await interaction.deferReply({ ephemeral: true });
+    try {
+      const res = await axios.post(process.env.GAS_URL, { action: "list_remind" });
+      const items = res.data.items || []; // [{ id, remindAt, channelId, mention, message }]
+
+      if (items.length === 0) {
+        await interaction.editReply("現在、未送信のリマインドはありません。");
+        return;
+      }
+
+      const embed = new EmbedBuilder()
+        .setTitle("未送信のリマインド一覧")
+        .setDescription(
+          items
+            .map((item, i) => `**${i + 1}.** \`${item.remindAt}\` <#${item.channelId}> (${item.mention})\n> ${item.message}`)
+            .join("\n\n")
+        );
+
+      // 最大25件までセレクトメニューに格納可能
+      const select = new StringSelectMenuBuilder()
+        .setCustomId("remind_cancel_select")
+        .setPlaceholder("キャンセルするリマインドを選択...")
+        .addOptions(
+          items.slice(0, 25).map(item => ({
+            label: `${item.remindAt} / ${item.message.slice(0, 40)}`,
+            value: String(item.id)
+          }))
+        );
+
+      await interaction.editReply({
+        embeds: [embed],
+        components: [new ActionRowBuilder().addComponents(select)]
+      });
+    } catch (err) {
+      console.error(err);
+      await interaction.editReply("一覧の取得に失敗しました。");
+    }
+    return;
+  }
+
+  // 4. セレクトメニューで選択 → GASへキャンセルリクエスト
+  if (interaction.isStringSelectMenu() && interaction.customId === "remind_cancel_select") {
+    await interaction.deferUpdate();
+    const targetId = interaction.values[0];
+    try {
+      await axios.post(process.env.GAS_URL, {
+        action: "cancel_remind",
+        id: targetId
+      });
+      await interaction.editReply({
+        content: `リマインド（ID: \`${targetId}\`）をキャンセルしました。`,
+        embeds: [],
+        components: []
+      });
+    } catch (err) {
+      console.error(err);
+      await interaction.editReply({ content: "キャンセルに失敗しました。", components: [] });
+    }
+  }
 });
 
 //GASでwakeさせること。
@@ -34,36 +194,17 @@ http
           return;
         }
 //リマインドに反応して特定チャンネルへ投稿を行います
-            if (dataObject.type == "remind") {
-          var jsonarrangement = JSON.parse(dataObject.content);
-          var jsonDeployment;
-          var planstring;
-          var planchannel;
-          var r = 0;
-        
-        console.log("post:" + jsonarrangement + r);
-
-          for (r = 0; r < jsonarrangement.length; r++) {
-            jsonDeployment = jsonarrangement[r];
-            planstring = jsonDeployment[0];
-            planchannel = jsonDeployment[1];
-
-            
-            planchannel.toString();
-
-            console.log(planstring);
-            console.log(planchannel);
-
-               client.channels
-              .cache.get(planchannel)
-              .send(
-                 '@everyone' + "\n" +
-                  planstring +
-                  "\n とジャック様がおっしゃっています。"
-              );
-
-          };
-          };
+if (dataObject.type == "remind") {
+  const jsonarrangement = JSON.parse(dataObject.content);
+  for (let r = 0; r < jsonarrangement.length; r++) {
+    const [planstring, planchannel, mention] = jsonarrangement[r];
+    const targetMention = mention || "@everyone"; // 未指定なら従来通り @everyone
+    const ch = client.channels.cache.get(String(planchannel));
+    if (ch) {
+      ch.send(`${targetMention}\n${planstring}\nと芦川様がおっしゃっています。`);
+    }
+  }
+};
 
  //応募フォームと連携してリマインドを送ります       
               if (dataObject.type == "notice") {
